@@ -1,9 +1,13 @@
 # { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
 
 from genlayer import *
+from datetime import datetime, timezone
 import hashlib
 import json
 import typing
+
+# Bounded timeout after which an OPEN report stuck on a PENDING oracle audit can be safely refunded
+PENDING_REFUND_DELAY_SECONDS = 86_400  # 24 hours
 
 
 @gl.evm.contract_interface
@@ -23,18 +27,35 @@ def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def parse_chain_datetime_epoch(raw_dt: str) -> int:
+    s = str(raw_dt or "").strip()
+    if not s:
+        raise ValueError("Missing trusted chain timestamp in gl.message_raw['datetime']")
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return int(dt.timestamp())
+
+
 class CertBountyVault(gl.Contract):
     """
     Native-GEN Security Bounty Vault for TLS Certificate Transparency / CAA Breach Reports.
 
     - Domain owner funds a native GEN bounty program for a domain with a minimum anti-spam bond.
     - Security researchers submit a PENDING audit_id on CTPolicyOracle with a GEN reporter bond
-      (duplicate cert_sha256 fingerprints on the same program are rejected).
+      (duplicate cert_sha256 fingerprints on the same program are rejected while active/settled).
     - settle_report() reads CTPolicyOracle synchronously:
         * CAA_VIOLATION -> pays bounty + returns bond to researcher; marks program PAID_OUT so
           no second outstanding report can double-drain the bounty (other open reports unwind safely).
         * CAA_COMPLIANT / CERT_NOT_FOUND -> slashes reporter bond to domain owner; bounty stays ACTIVE.
-        * POLICY_UNAVAILABLE / UNMAPPED_ISSUER -> no-fault unwind returning bond to researcher.
+        * POLICY_UNAVAILABLE / UNMAPPED_ISSUER -> no-fault unwind returning bond to researcher and
+          clearing the fingerprint lock so a transient outage does not permanently block reporting.
+    - refund_expired_pending_report() provides a bounded chain-time escape hatch (24h) so a report
+      whose oracle audit never leaves PENDING cannot lock the reporter bond permanently.
     - Pull-payment withdrawals via _Wallet.emit_transfer with exact wei conservation accounting.
     """
 
@@ -68,6 +89,9 @@ class CertBountyVault(gl.Contract):
         if not raw:
             raise ValueError(f"CTPolicyOracle audit not found: {audit_id}")
         return json.loads(raw)
+
+    def _chain_epoch(self) -> int:
+        return parse_chain_datetime_epoch(gl.message_raw["datetime"])
 
     def _credit(self, recipient: Address, amount_wei: int) -> None:
         if amount_wei <= 0:
@@ -133,6 +157,7 @@ class CertBountyVault(gl.Contract):
         if self.reported_fingerprints.get(fp_key, ""):
             raise ValueError("This cert_sha256 was already reported on this program")
 
+        now_epoch = self._chain_epoch()
         self.report_counter = u256(int(self.report_counter) + 1)
         rid = f"RPT-{int(self.report_counter):04d}"
 
@@ -144,6 +169,8 @@ class CertBountyVault(gl.Contract):
             "cert_sha256": audit["cert_sha256"],
             "reporter": reporter,
             "bond_wei": bond_wei,
+            "created_at_epoch": now_epoch,
+            "refund_available_after_epoch": now_epoch + PENDING_REFUND_DELAY_SECONDS,
             "status": "OPEN",
             "reporter_payout_wei": 0,
             "sponsor_payout_wei": 0,
@@ -214,16 +241,60 @@ class CertBountyVault(gl.Contract):
             self._credit(Address(prog["sponsor"]), bond)
             return "REJECTED_SLASHED"
 
-        # POLICY_UNAVAILABLE / UNMAPPED_ISSUER -> no-fault bond refund
+        # POLICY_UNAVAILABLE / UNMAPPED_ISSUER -> no-fault bond refund and release fingerprint lock
         report["status"] = "VOIDED_NO_FAULT"
         report["oracle_status"] = a_status
+        report["oracle_digest"] = audit.get("audit_digest", "")
         report["reporter_payout_wei"] = bond
         report["settlement_digest"] = sha256_hex(canonical_json(report))
         self.reports[report_id] = canonical_json(report)
 
+        fp_key = f"{report['program_id']}:{report['cert_sha256']}"
+        self.reported_fingerprints[fp_key] = ""
+
         self.total_locked_wei = u256(int(self.total_locked_wei) - bond)
         self._credit(Address(report["reporter"]), bond)
         return "VOIDED_NO_FAULT"
+
+    @gl.public.write
+    def refund_expired_pending_report(self, report_id: str) -> str:
+        """
+        Bounded no-fault refund escape hatch if an OPEN report's oracle audit remains PENDING
+        past PENDING_REFUND_DELAY_SECONDS (24h) in trusted chain time.
+        """
+        raw_r = self.reports.get(report_id, "")
+        if not raw_r:
+            raise ValueError(f"Report not found: {report_id}")
+        report = json.loads(raw_r)
+        if report["status"] != "OPEN":
+            raise ValueError(f"Report {report_id} already settled ({report['status']})")
+
+        prog = json.loads(self.programs[report["program_id"]])
+        if prog["status"] == "PAID_OUT":
+            raise ValueError("Program already PAID_OUT; call settle_report for immediate refund")
+
+        audit = self._read_audit(report["audit_id"])
+        if audit.get("status", "PENDING") != "PENDING":
+            raise ValueError(f"Audit {report['audit_id']} is already sealed ({audit.get('status')}); call settle_report")
+
+        now_epoch = self._chain_epoch()
+        refund_after = int(report.get("refund_available_after_epoch", 0))
+        if now_epoch < refund_after:
+            raise ValueError(f"Pending report refund not yet available (chain_epoch={now_epoch}, refund_after={refund_after})")
+
+        bond = int(report["bond_wei"])
+        report["status"] = "EXPIRED_NO_FAULT"
+        report["oracle_status"] = "PENDING"
+        report["reporter_payout_wei"] = bond
+        report["settlement_digest"] = sha256_hex(canonical_json(report))
+        self.reports[report_id] = canonical_json(report)
+
+        fp_key = f"{report['program_id']}:{report['cert_sha256']}"
+        self.reported_fingerprints[fp_key] = ""
+
+        self.total_locked_wei = u256(int(self.total_locked_wei) - bond)
+        self._credit(Address(report["reporter"]), bond)
+        return "EXPIRED_NO_FAULT"
 
     @gl.public.write
     def withdraw(self) -> int:
